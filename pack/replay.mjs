@@ -59,7 +59,8 @@ function run(record) {
 
 const arg = process.argv[2];
 if (arg === '--cards') {
-  console.log(JSON.stringify({ cards: data.cards, counters: data.counters || {} }));
+  // actors by the names the world's ledgers go by, as the engine itself reads them
+  console.log(JSON.stringify({ cards: data.cards.map(c => ({ ...c, actors: (c.actors || []).map(core.canonicalActor) })), counters: data.counters || {} }));
 } else if (arg === '--self-test') {
   const assert = (await import('node:assert')).strict;
   const record = { format: 'global-wargame-replay/1', title: 't', players: [{ name: 'A', country: 'United States' }, { name: 'B', country: 'China' }],
