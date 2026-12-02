@@ -163,7 +163,7 @@
 
   /* Counter-prompt modal */
   .counter-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.85); display: flex; align-items: center; justify-content: center; z-index: 1000; }
-  .counter-modal[hidden] { display: none; }
+  .counter-modal[hidden], .btn[hidden] { display: none; }
   .counter-modal-inner { background: var(--bg2); border: 1px solid var(--accent); padding: 24px; max-width: 860px; width: 95%; max-height: 86vh; overflow-y: auto; }
   .counter-modal h3 { color: var(--accent); margin: 0 0 8px; font-size: 13px; letter-spacing: 2px; text-transform: uppercase; }
   .counter-modal .cm-msg { color: var(--text2); font-size: 12px; line-height: 1.6; margin: 0 0 14px; }
@@ -406,6 +406,8 @@
     <div class="setup-actions">
       <button class="btn" id="btn-add-player">+ Add Player</button>
       <button class="btn primary" id="btn-start" disabled>Start Game</button>
+      <button class="btn" id="btn-load-replay" title="Play back a game saved as a .json file">Load recorded game</button>
+      <input type="file" id="replay-file" accept=".json,application/json" hidden>
     </div>
   </div>
 
@@ -424,6 +426,8 @@
     <div class="hand" id="gt-hand"></div>
 
     <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;">
+      <button class="btn primary" id="btn-replay-next" hidden>▶ Next play</button>
+      <button class="btn" id="btn-replay-auto" hidden>▶▶ Play all</button>
       <button class="btn" id="btn-skip">Skip turn</button>
       <button class="btn" id="btn-redraw">Redraw hand</button>
       <button class="btn" id="btn-endgame">End Game</button>
@@ -632,6 +636,7 @@ if (!CARDS.length) {
   });
 }
 
+// @headless-begin  (pack/replay.mjs runs the code between these marks with no page: keep it free of document/window/GAME)
 const PHASE_LABEL = {COM:'Competition', CON:'Conflict', CRI:'Crisis'};
 const DOMAIN_LABEL = {D:'Diplomatic', I:'Informational', M:'Military', E:'Economic'};
 const RISK_MAG = {LOW:10, MEDIUM:20, HIGH:35, CRITICAL:55};
@@ -1088,6 +1093,7 @@ function endOfTurnMarketUpdate(world) {
 }
 
 function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+// @headless-end
 
 // ===========================================================================
 // UI — Tab switching
@@ -1491,6 +1497,7 @@ startBtn.addEventListener('click', () => {
 });
 
 function drawHand(country) {
+  if (GAME && GAME.replay) return [];   // a recorded game deals its own cards
   const canon = canonicalActor(country);
   const pool = CARDS.filter(c => (c.actors || []).map(canonicalActor).includes(canon));
   // A country with no cards (Afghanistan, Spain) gets an empty hand and
@@ -1511,7 +1518,14 @@ function renderGame() {
   const p = GAME.players[GAME.currentIdx];
   document.getElementById('gt-player').textContent = p.name;
   document.getElementById('gt-country').textContent = p.country;
-  document.getElementById('gt-turn').textContent = `Turn ${GAME.turn} of ${TURNS_PER_PLAYER}`;
+  const rp = GAME.replay;
+  document.getElementById('gt-turn').textContent = rp
+    ? `${rp.title} · play ${rp.i + 1} of ${rp.plays.length} · turn ${GAME.turn}`
+    : `Turn ${GAME.turn} of ${TURNS_PER_PLAYER}`;
+  document.getElementById('btn-replay-next').hidden = !rp;
+  document.getElementById('btn-replay-auto').hidden = !rp;
+  document.getElementById('btn-skip').hidden = !!rp;
+  document.getElementById('btn-redraw').hidden = !!rp;
 
   // Scoreboard
   const scoreEl = document.getElementById('gt-scores');
@@ -1525,7 +1539,7 @@ function renderGame() {
   const hand = GAME.hands[p.idx] || [];
   const handEl = document.getElementById('gt-hand');
   if (hand.length === 0) {
-    handEl.innerHTML = `<div class="empty-state">No cards in hand. Press Redraw or Skip.</div>`;
+    handEl.innerHTML = `<div class="empty-state">${rp ? 'This player holds back. Press Next play.' : 'No cards in hand. Press Redraw or Skip.'}</div>`;
   } else {
     handEl.innerHTML = hand.map((c, i) => {
       const s = scoreCard(c);
@@ -1574,6 +1588,7 @@ function renderLog() {
   log.scrollTop = 0;
 }
 
+// @headless-begin
 // Heuristic target extractor: try defender's actor first, then keyword match
 // card text against known country names, else default to attacker's country.
 const TARGET_KEYWORDS = {
@@ -1669,6 +1684,52 @@ function diffDime(before, after) {
   return hasDelta ? d : null;
 }
 
+// One card play against a world, with no page and no game: the target, the
+// ruling, the effects applied, and what moved. Hot-seat play, a recorded
+// game and pack/replay.mjs all rule through here.
+function resolvePlay(world, card, counterCard, attackerCountry, defenderCountry, turn, play) {
+  const targetCountry = deriveTarget(card, attackerCountry, counterCard, defenderCountry, world);
+  // Snapshot DIME + market prev BEFORE applying effects so deltas reflect this play.
+  const beforeAttacker = snapshotDime(attackerCountry, world);
+  const beforeTarget   = targetCountry !== attackerCountry ? snapshotDime(targetCountry, world) : null;
+  snapshotMarketPrev(world);
+  const res = adjudicate(card, counterCard, world, { attacker: attackerCountry, defender: defenderCountry, turn, play });
+  applyEffects(card, res.outcome, world, targetCountry, attackerCountry);
+  const afterAttacker = snapshotDime(attackerCountry, world);
+  const afterTarget   = targetCountry !== attackerCountry ? snapshotDime(targetCountry, world) : null;
+  return { res, targetCountry, attackerDeltas: diffDime(beforeAttacker, afterAttacker), targetDeltas: diffDime(beforeTarget, afterTarget) };
+}
+
+// A recorded game, checked: {format, title, players:[{name, country}], plays:[...]}.
+// Plays go round by round in player order, so play i is player i % players.
+// Each is {card, counter?: {player, card}, note?} or {skip: true, note?}.
+// Returns a sentence saying what is wrong, or null.
+const REPLAY_FORMAT = 'global-wargame-replay/1';
+const REPLAY_MAX_ROUNDS = 30;
+function replayProblem(r, world, cards) {
+  if (!r || r.format !== REPLAY_FORMAT) return `Not a recorded game (format must be "${REPLAY_FORMAT}").`;
+  if (!Array.isArray(r.players) || r.players.length < 2) return 'A recorded game needs at least two players.';
+  const countries = r.players.map(p => canonicalActor(p && p.country));
+  const unknown = countries.find(c => !world.countries[c]);
+  if (unknown !== undefined) return `No such country in this catalogue: ${unknown}.`;
+  if (new Set(countries).size !== countries.length) return 'Two players hold the same country.';
+  if (!Array.isArray(r.plays) || !r.plays.length) return 'The recorded game has no plays.';
+  if (r.plays.length > REPLAY_MAX_ROUNDS * r.players.length) return `The recorded game is longer than ${REPLAY_MAX_ROUNDS} rounds.`;
+  const known = id => cards.some(c => c.id === id);
+  for (let i = 0; i < r.plays.length; i++) {
+    const pl = r.plays[i];
+    if (!pl || typeof pl !== 'object') return `Play ${i + 1} is not a play.`;
+    if (pl.skip) continue;
+    if (!known(pl.card)) return `Play ${i + 1}: no such card: ${pl.card}.`;
+    if (pl.counter) {
+      if (!known(pl.counter.card)) return `Play ${i + 1}: no such counter card: ${pl.counter.card}.`;
+      if (!r.players[pl.counter.player] || pl.counter.player === i % r.players.length) return `Play ${i + 1}: the counter must be another player's.`;
+    }
+  }
+  return null;
+}
+// @headless-end
+
 // Collect every canonical counter to `card` held by any non-current player.
 // Each entry: { owner, card: counterCard, handIdx }.
 function gatherAvailableCounters(card, currentPlayerIdx) {
@@ -1757,6 +1818,7 @@ function promptForCounter(playedCard, attacker, options, callback) {
 
 function playCard(handIdx) {
   if (!GAME) return;
+  if (GAME.replay) { replayNext(); return; }
   const p = GAME.players[GAME.currentIdx];
   const card = GAME.hands[p.idx][handIdx];
   if (!card) return;
@@ -1776,30 +1838,13 @@ function resolveCardPlay(card, handIdx, p, chosenCounter) {
   const defenderCountry  = bestDefenderOwner ? bestDefenderOwner.country : null;
   const playedTurn = GAME.turn;
 
-  // Derive target for globe visualisation
-  const targetCountry = deriveTarget(card, attackerCountry, bestDefender, defenderCountry, WORLD);
-
-  // Snapshot DIME + market prev BEFORE applying effects so deltas reflect this play.
-  const beforeAttacker = snapshotDime(attackerCountry);
-  const beforeTarget   = targetCountry !== attackerCountry ? snapshotDime(targetCountry) : null;
-  snapshotMarketPrev(WORLD);
-
-  const res = adjudicate(card, bestDefender, WORLD, {
-    attacker: attackerCountry,
-    defender: defenderCountry,
-    turn: playedTurn,
-    play: ++GAME.playSeq,
-  });
-  applyEffects(card, res.outcome, WORLD, targetCountry, attackerCountry);
-
-  const afterAttacker = snapshotDime(attackerCountry);
-  const afterTarget   = targetCountry !== attackerCountry ? snapshotDime(targetCountry) : null;
-  const attackerDeltas = diffDime(beforeAttacker, afterAttacker);
-  const targetDeltas   = diffDime(beforeTarget, afterTarget);
+  const { res, targetCountry, attackerDeltas, targetDeltas } =
+    resolvePlay(WORLD, card, bestDefender, attackerCountry, defenderCountry, playedTurn, ++GAME.playSeq);
 
   const summary = bestDefender
     ? `Countered by ${bestDefenderOwner.name} (${bestDefenderOwner.country}) with ${bestDefender.title}.`
     : `No counter played.`;
+  const note = GAME.replay ? GAME.replay.plays[GAME.replay.i - 1].note : '';
 
   GAME.log.push({
     turn: playedTurn,
@@ -1810,7 +1855,7 @@ function resolveCardPlay(card, handIdx, p, chosenCounter) {
     cardTitle: card.title,
     outcome: res.outcome,
     net: res.net,
-    summary,
+    summary: note ? summary + ' ' + note : summary,
     dimeDeltas: attackerDeltas,
     targetDimeDeltas: targetDeltas,
   });
@@ -1859,12 +1904,83 @@ function finishPlayerTurn() {
     endOfTurnMarketUpdate(WORLD);
     GAME.turn += 1;
   }
+  if (GAME.replay) {
+    replayDeal();
+    if (GAME.replay.i >= GAME.replay.plays.length) return true;
+  }
   return GAME.turn > TURNS_PER_PLAYER;
 }
 
-document.getElementById('btn-skip').addEventListener('click', () => {
+// ===========================================================================
+// RECORDED GAMES — a game somebody (or a program) already decided, played
+// back through the same adjudicator one play at a time.
+// ===========================================================================
+let replayTimer = null;
+function loadReplay(r) {
+  WORLD = createWorld();
+  const problem = replayProblem(r, WORLD, CARDS);
+  if (problem) { document.getElementById('setup-warn').textContent = problem; return false; }
+  const players = r.players.map((p, i) => ({
+    idx: i, name: String(p.name || `Player ${i+1}`), country: canonicalActor(p.country), cardsPlayed: [], score: 0,
+  }));
+  GAME = {
+    players, currentIdx: 0, turn: 1, playSeq: 0,
+    totalTurns: r.plays.length, hands: {}, log: [],
+    replay: { title: String(r.title || 'Recorded game'), plays: r.plays, i: 0 },
+  };
+  players.forEach(p => GAME.hands[p.idx] = []);
+  replayDeal();
+  document.getElementById('setup-warn').textContent = '';
+  document.getElementById('play-setup').hidden = true;
+  document.getElementById('play-end').hidden = true;
+  document.getElementById('play-game').hidden = false;
+  renderGame();
+  broadcastState();
+  return true;
+}
+// The next recorded card is the only card in its player's hand.
+function replayDeal() {
+  const r = GAME.replay;
+  const pl = r.plays[r.i];
+  GAME.players.forEach(p => GAME.hands[p.idx] = []);
+  if (pl && !pl.skip) GAME.hands[GAME.currentIdx] = [cardById(pl.card)];
+}
+function replayNext() {
+  const r = GAME && GAME.replay;
+  if (!r || r.i >= r.plays.length) return;
+  const pl = r.plays[r.i++];
+  const p = GAME.players[GAME.currentIdx];
+  if (pl.skip) { skipTurn(pl.note); return; }
+  const counter = pl.counter ? { owner: GAME.players[pl.counter.player], card: cardById(pl.counter.card), handIdx: -1 } : null;
+  resolveCardPlay(cardById(pl.card), 0, p, counter);
+}
+function replayAuto(on) {
+  clearInterval(replayTimer);
+  replayTimer = on ? setInterval(() => {
+    if (!GAME || !GAME.replay || GAME.replay.i >= GAME.replay.plays.length) { replayAuto(false); return; }
+    replayNext();
+  }, 2500) : null;
+  document.getElementById('btn-replay-auto').textContent = on ? '❚❚ Pause' : '▶▶ Play all';
+}
+document.getElementById('btn-replay-next').addEventListener('click', replayNext);
+document.getElementById('btn-replay-auto').addEventListener('click', () => replayAuto(!replayTimer));
+document.getElementById('btn-load-replay').addEventListener('click', () => document.getElementById('replay-file').click());
+document.getElementById('replay-file').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  file.text().then(text => {
+    let r = null;
+    try { r = JSON.parse(text); } catch (err) { /* replayProblem says so */ }
+    loadReplay(r);
+  });
+});
+
+document.getElementById('btn-skip').addEventListener('click', () => skipTurn());
+function skipTurn(note) {
   if (!GAME) return;
   const p = GAME.players[GAME.currentIdx];
+  const held = 'Player held back this turn.' + (note ? ' ' + note : '');
   // Snapshot prev so the per-turn delta panel doesn't keep re-showing the
   // previous play's price move on a skipped turn.
   snapshotMarketPrev(WORLD);
@@ -1878,7 +1994,7 @@ document.getElementById('btn-skip').addEventListener('click', () => {
     cardTitle: '(skipped turn)',
     outcome: 'PARTIAL',
     net: 0,
-    summary: 'Player held back this turn.',
+    summary: held,
   });
   const ended = finishPlayerTurn();
   broadcastState({
@@ -1891,11 +2007,11 @@ document.getElementById('btn-skip').addEventListener('click', () => {
     turn: playedTurn,
     cardId: null,
     cardTitle: 'skipped',
-    summary: 'Player held back this turn.',
+    summary: held,
   });
   if (ended) endGame();
   else renderGame();
-});
+}
 document.getElementById('btn-redraw').addEventListener('click', () => {
   if (!GAME) return;
   const p = GAME.players[GAME.currentIdx];
@@ -1905,6 +2021,7 @@ document.getElementById('btn-redraw').addEventListener('click', () => {
 document.getElementById('btn-endgame').addEventListener('click', endGame);
 
 function endGame() {
+  if (replayTimer) replayAuto(false);
   document.getElementById('play-game').hidden = true;
   document.getElementById('play-end').hidden = false;
   const ranked = GAME.players.slice().sort((a,b) => favourabilityScore(WORLD.countries[b.country]) - favourabilityScore(WORLD.countries[a.country]));

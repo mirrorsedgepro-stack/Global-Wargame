@@ -42,6 +42,27 @@ Open **home.html** in any modern browser. From there:
 
 No install and no network are required. Everything runs locally. `OFFLINE-INSTALL.md` covers a USB-stick copy. Some browsers block `fetch()` on `file://` URLs; a local static server is only needed if Diagnostics cannot see the files.
 
+## Recorded games
+
+A game that was decided somewhere else (by people at a table, or by a program) can be played back through the same adjudicator. In **Play** → Play Game, **Load recorded game** takes a `.json` file:
+
+```json
+{ "format": "global-wargame-replay/1",
+  "title": "Viti Gate, 2 December",
+  "players": [ {"name": "Blue", "country": "Australia"}, {"name": "Red", "country": "China"} ],
+  "plays": [ {"card": "COM-D-02", "note": "Blue opens with the Quad."},
+             {"skip": true},
+             {"card": "COM-D-15", "counter": {"player": 1, "card": "COM-D-11"}},
+             {"card": "COM-D-01"} ] }
+```
+
+- Plays go round by round in player order, so the first play is the first player's, the second the second player's, and so on. A player who does nothing that round is `{"skip": true}`.
+- A record holds the cards only. The outcomes are worked out again each time it is loaded, and the same record always gives the same outcomes.
+- **▶ Next play** (or a click on the card shown) plays one; **▶▶ Play all** plays one every 2.5 seconds. The globe follows as in a live game.
+- A record with an unknown card or country, two players on one country, or more than 30 rounds is refused with a sentence saying why.
+
+`node pack/replay.mjs game.json` rules the same record with no browser and prints the log as JSON. It runs the code in `engine.html` between the `@headless` marks, so there is one adjudicator, not two; keep `document`, `window` and `GAME` out of that code. `node pack/replay.mjs --self-test` checks it, and `--cards` prints the catalogue.
+
 ## Phases and domains
 
 Cards are categorized by **phase**:
