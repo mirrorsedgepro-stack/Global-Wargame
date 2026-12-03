@@ -140,6 +140,8 @@
   .score-summary .sc-val { font-family: 'Courier New', monospace; color: var(--text); }
 
   .hand { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-top: 16px; }
+  /* A recorded game shows one card or none: hold the hand's height so Next play stays under the pointer. */
+  .replaying .hand { min-height: 136px; align-content: start; }
   .hand-card { background: var(--bg2); border: 1px solid var(--border); padding: 12px; cursor: pointer; transition: all 0.15s; position: relative; }
   .hand-card:hover { border-color: var(--accent); transform: translateY(-2px); }
   .hand-card.selected { border-color: var(--accent); background: var(--bg3); }
@@ -1522,6 +1524,7 @@ function renderGame() {
   document.getElementById('gt-turn').textContent = rp
     ? `${rp.title} · play ${rp.i + 1} of ${rp.plays.length} · turn ${GAME.turn}`
     : `Turn ${GAME.turn} of ${TURNS_PER_PLAYER}`;
+  document.getElementById('play-game').classList.toggle('replaying', !!rp);
   document.getElementById('btn-replay-next').hidden = !rp;
   document.getElementById('btn-replay-auto').hidden = !rp;
   document.getElementById('btn-skip').hidden = !!rp;
